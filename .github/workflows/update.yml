@@ -23,11 +23,11 @@ jobs:
 
       - name: Instalar dependencias
         run: |
+          python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Ejecutar actualizador IPTV
-        run: |
-          python scripts/update_playlist.py
+        run: python scripts/update_playlist.py
 
       - name: Guardar listas actualizadas
         run: |
