@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import requests
 
+from urllib.parse import urljoin, urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ==========================================
@@ -30,6 +31,10 @@ LOGO_TIMEOUT = 10
 
 MAX_WORKERS = 20
 RETRIES = 2
+
+# Comprobación HLS
+MAX_HLS_VARIANTS = 3
+MAX_HLS_SEGMENTS = 3
 
 HEADERS = {
     "User-Agent": "VLC/3.0.20 LibVLC/3.0.20"
@@ -310,8 +315,6 @@ def assign_group(extinf, country):
             count=1
         )
 
-    # Insertar el grupo antes de la coma que separa
-    # los atributos del nombre del canal.
     return extinf.replace(
         ",",
         f' group-title="{group}",',
@@ -320,29 +323,227 @@ def assign_group(extinf, country):
 
 
 # ==========================================
-# COMPROBAR STREAMS
+# DETECTAR LISTAS HLS
+# ==========================================
+
+def is_hls_playlist(content, content_type=""):
+
+    text = content.lstrip("\ufeff \r\n\t")
+
+    content_type = content_type.lower()
+
+    return (
+        text.startswith("#EXTM3U")
+        or "mpegurl" in content_type
+    )
+
+
+# ==========================================
+# COMPROBAR SEGMENTO DE VIDEO
+# ==========================================
+
+def check_video_segment(url):
+
+    for intento in range(RETRIES + 1):
+
+        try:
+
+            with requests.get(
+                url,
+                headers=HEADERS,
+                timeout=TIMEOUT,
+                stream=True,
+                allow_redirects=True
+            ) as response:
+
+                if response.status_code not in (200, 206):
+
+                    raise requests.RequestException(
+                        f"HTTP {response.status_code}"
+                    )
+
+                content_type = response.headers.get(
+                    "Content-Type", ""
+                ).lower()
+
+                if (
+                    "text/html" in content_type
+                    or "mpegurl" in content_type
+                ):
+                    return False
+
+                data = next(
+                    response.iter_content(chunk_size=1024),
+                    b""
+                )
+
+                if not data:
+                    raise requests.RequestException(
+                        "Segmento vacío"
+                    )
+
+                # Evitar confundir otra lista M3U8 con vídeo
+                if data.lstrip(
+                    b"\xef\xbb\xbf \r\n\t"
+                ).startswith(b"#EXTM3U"):
+                    return False
+
+                return True
+
+        except requests.RequestException:
+
+            if intento < RETRIES:
+                time.sleep(1)
+
+    return False
+
+
+# ==========================================
+# COMPROBAR LISTA HLS
+# ==========================================
+
+def check_hls_playlist(url, depth=0):
+
+    if depth > 2:
+        return False
+
+    for intento in range(RETRIES + 1):
+
+        try:
+
+            with requests.get(
+                url,
+                headers=HEADERS,
+                timeout=TIMEOUT,
+                allow_redirects=True
+            ) as response:
+
+                response.raise_for_status()
+
+                content = response.text
+
+                content_type = response.headers.get(
+                    "Content-Type", ""
+                )
+
+                base_url = response.url
+
+            if not is_hls_playlist(content, content_type):
+                return False
+
+            lines = [
+                line.strip()
+                for line in content.splitlines()
+                if line.strip()
+            ]
+
+            # ----------------------------------
+            # PRIMERO: BUSCAR VARIANTES HLS
+            # ----------------------------------
+
+            variants = []
+
+            for index, line in enumerate(lines):
+
+                if line.startswith("#EXT-X-STREAM-INF"):
+
+                    for next_line in lines[index + 1:]:
+
+                        if not next_line.startswith("#"):
+
+                            variants.append(
+                                urljoin(base_url, next_line)
+                            )
+
+                            break
+
+                    if len(variants) >= MAX_HLS_VARIANTS:
+                        break
+
+            # Si es una lista maestra, comprobar sus variantes
+            if variants:
+
+                for variant_url in variants:
+
+                    if check_hls_playlist(
+                        variant_url,
+                        depth + 1
+                    ):
+                        return True
+
+                return False
+
+            # ----------------------------------
+            # SEGUNDO: BUSCAR SEGMENTOS DE VIDEO
+            # ----------------------------------
+
+            segments = []
+
+            for line in lines:
+
+                if line.startswith("#"):
+                    continue
+
+                segments.append(
+                    urljoin(base_url, line)
+                )
+
+                if len(segments) >= MAX_HLS_SEGMENTS:
+                    break
+
+            # Comprobar los segmentos encontrados
+            for segment_url in segments:
+
+                if check_video_segment(segment_url):
+                    return True
+
+            return False
+
+        except requests.RequestException:
+
+            if intento < RETRIES:
+                time.sleep(1)
+
+    return False
+
+
+# ==========================================
+# COMPROBAR STREAM PRINCIPAL
 # ==========================================
 
 def check_stream(url):
 
     for intento in range(RETRIES + 1):
 
-        response = None
-
         try:
 
-            response = requests.get(
+            path = urlparse(url).path.lower()
+
+            # Comprobar directamente los enlaces M3U8
+            if path.endswith(".m3u8"):
+
+                if check_hls_playlist(url):
+                    return True
+
+                if intento < RETRIES:
+                    time.sleep(1)
+
+                continue
+
+            # Comprobación normal de otros formatos
+            with requests.get(
                 url,
                 headers=HEADERS,
                 timeout=TIMEOUT,
                 stream=True,
                 allow_redirects=True
-            )
+            ) as response:
 
-            if response.status_code not in (200, 206):
-                pass
+                if response.status_code not in (200, 206):
 
-            else:
+                    raise requests.RequestException(
+                        f"HTTP {response.status_code}"
+                    )
 
                 content_type = response.headers.get(
                     "Content-Type", ""
@@ -356,19 +557,37 @@ def check_stream(url):
                     b""
                 )
 
-                if primer_bloque:
-                    return True
+                if not primer_bloque:
+
+                    raise requests.RequestException(
+                        "Respuesta vacía"
+                    )
+
+                # Detectar HLS aunque no termine en .m3u8
+                if primer_bloque.lstrip(
+                    b"\xef\xbb\xbf \r\n\t"
+                ).startswith(b"#EXTM3U"):
+
+                    comprobar_hls = True
+
+                elif "mpegurl" in content_type:
+
+                    comprobar_hls = True
+
+                else:
+
+                    comprobar_hls = False
+
+            if comprobar_hls:
+
+                return check_hls_playlist(url)
+
+            return True
 
         except requests.RequestException:
-            pass
 
-        finally:
-
-            if response is not None:
-                response.close()
-
-        if intento < RETRIES:
-            time.sleep(1)
+            if intento < RETRIES:
+                time.sleep(1)
 
     return False
 
