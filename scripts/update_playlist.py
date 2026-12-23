@@ -8,7 +8,7 @@ import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ==========================================
-# CONFIGURACIÓN
+# CONFIGURACION
 # ==========================================
 
 SOURCES = {
@@ -26,6 +26,8 @@ OUTPUT_DIR = "output"
 
 TIMEOUT = 20
 DOWNLOAD_TIMEOUT = 30
+LOGO_TIMEOUT = 10
+
 MAX_WORKERS = 20
 RETRIES = 2
 
@@ -39,19 +41,23 @@ HEADERS = {
 # ==========================================
 
 def download_logo_map():
+
     for intento in range(RETRIES + 1):
+
         try:
             response = requests.get(
                 LOGOS_URL,
                 headers=HEADERS,
                 timeout=DOWNLOAD_TIMEOUT
             )
+
             response.raise_for_status()
 
             logos = response.json()
             logo_map = {}
 
             for item in logos:
+
                 channel = item.get("channel")
                 feed = item.get("feed") or ""
                 url = item.get("url")
@@ -78,9 +84,11 @@ def download_logo_map():
             }
 
             print(f"Logos disponibles: {len(result)}")
+
             return result
 
         except (requests.RequestException, ValueError) as error:
+
             print(
                 f"Error descargando logos "
                 f"(intento {intento + 1}/{RETRIES + 1}): {error}"
@@ -91,6 +99,7 @@ def download_logo_map():
 
     print("No se pudo descargar la base de logos.")
     print("Se conservarán los logos originales.")
+
     return {}
 
 
@@ -106,7 +115,6 @@ def add_missing_logo(extinf, logo_map):
         re.IGNORECASE
     )
 
-    # Conservar los logos existentes.
     if existing and existing.group(1).strip():
         return extinf
 
@@ -116,8 +124,6 @@ def add_missing_logo(extinf, logo_map):
         re.IGNORECASE
     )
 
-    # Sin identificador no podemos garantizar
-    # que el logo corresponda al canal.
     if not tvg_id or not tvg_id.group(1).strip():
         return extinf
 
@@ -137,6 +143,7 @@ def add_missing_logo(extinf, logo_map):
         return extinf
 
     if existing:
+
         return (
             extinf[:existing.start(1)]
             + logo
@@ -151,6 +158,63 @@ def add_missing_logo(extinf, logo_map):
 
 
 # ==========================================
+# COMPROBAR LOGOS
+# ==========================================
+
+def check_logo(url):
+
+    if not url:
+        return False
+
+    for intento in range(RETRIES + 1):
+
+        response = None
+
+        try:
+
+            response = requests.get(
+                url,
+                headers=HEADERS,
+                timeout=LOGO_TIMEOUT,
+                stream=True,
+                allow_redirects=True
+            )
+
+            if response.status_code != 200:
+
+                if intento < RETRIES:
+                    time.sleep(1)
+
+                continue
+
+            content_type = response.headers.get(
+                "Content-Type", ""
+            ).lower()
+
+            if "image/" not in content_type:
+                return False
+
+            data = next(
+                response.iter_content(chunk_size=512),
+                b""
+            )
+
+            return bool(data)
+
+        except requests.RequestException:
+
+            if intento < RETRIES:
+                time.sleep(1)
+
+        finally:
+
+            if response is not None:
+                response.close()
+
+    return False
+
+
+# ==========================================
 # DESCARGAR LISTAS M3U
 # ==========================================
 
@@ -159,6 +223,7 @@ def download_playlist(url):
     for intento in range(RETRIES + 1):
 
         try:
+
             response = requests.get(
                 url,
                 timeout=DOWNLOAD_TIMEOUT,
@@ -167,14 +232,18 @@ def download_playlist(url):
 
             response.raise_for_status()
 
-            contenido = response.text.lstrip("\ufeff \r\n\t")
+            contenido = response.text.lstrip(
+                "\ufeff \r\n\t"
+            )
 
             if not contenido.startswith("#EXTM3U"):
+
                 raise ValueError(
                     "La respuesta no contiene una cabecera M3U válida."
                 )
 
             if not parse_playlist(contenido):
+
                 raise ValueError(
                     "La lista M3U no contiene canales válidos."
                 )
@@ -211,6 +280,7 @@ def parse_playlist(content):
             continue
 
         if line.startswith("#EXTINF"):
+
             pending_info = line
 
         elif pending_info and not line.startswith("#"):
@@ -240,9 +310,11 @@ def assign_group(extinf, country):
             count=1
         )
 
+    # Insertar el grupo antes de la coma que separa
+    # los atributos del nombre del canal.
     return extinf.replace(
-        "#EXTINF:",
-        f'#EXTINF: group-title="{group}",',
+        ",",
+        f' group-title="{group}",',
         1
     )
 
@@ -258,6 +330,7 @@ def check_stream(url):
         response = None
 
         try:
+
             response = requests.get(
                 url,
                 headers=HEADERS,
@@ -266,7 +339,17 @@ def check_stream(url):
                 allow_redirects=True
             )
 
-            if response.status_code in (200, 206):
+            if response.status_code not in (200, 206):
+                pass
+
+            else:
+
+                content_type = response.headers.get(
+                    "Content-Type", ""
+                ).lower()
+
+                if "text/html" in content_type:
+                    return False
 
                 primer_bloque = next(
                     response.iter_content(chunk_size=1024),
@@ -304,6 +387,7 @@ def remove_duplicates(channels):
         url = url.strip()
 
         if url and url not in seen:
+
             seen.add(url)
             result.append((extinf, url))
 
@@ -319,10 +403,83 @@ def playlist_text(channels):
     lines = ["#EXTM3U"]
 
     for extinf, url in channels:
+
         lines.append(extinf)
         lines.append(url)
 
     return "\n".join(lines) + "\n"
+
+
+# ==========================================
+# ESTADISTICAS DE LOGOS
+# ==========================================
+
+def logo_statistics(country, channels):
+
+    logo_urls = []
+    channels_with_logo = 0
+
+    for extinf, url in channels:
+
+        match = re.search(
+            r'\btvg-logo="([^"]*)"',
+            extinf,
+            re.IGNORECASE
+        )
+
+        if match and match.group(1).strip():
+
+            channels_with_logo += 1
+            logo_urls.append(match.group(1).strip())
+
+    missing_logos = len(channels) - channels_with_logo
+
+    unique_logos = list(set(logo_urls))
+
+    print(
+        f"{country}: comprobando "
+        f"{len(unique_logos)} direcciones de logos..."
+    )
+
+    logo_results = {}
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+
+        futures = {
+            executor.submit(check_logo, logo): logo
+            for logo in unique_logos
+        }
+
+        for future in as_completed(futures):
+
+            logo = futures[future]
+
+            try:
+                logo_results[logo] = future.result()
+
+            except Exception:
+                logo_results[logo] = False
+
+    valid_logos = sum(logo_results.values())
+
+    broken_logos = len(unique_logos) - valid_logos
+
+    print("")
+    print(f"===== LOGOS {country} =====")
+    print(f"Canales con logo: {channels_with_logo}")
+    print(f"Canales sin logo: {missing_logos}")
+    print(f"Direcciones comprobadas: {len(unique_logos)}")
+    print(f"Logos correctos: {valid_logos}")
+    print(f"Logos con errores: {broken_logos}")
+    print("===========================")
+    print("")
+
+    return {
+        "with_logo": channels_with_logo,
+        "without_logo": missing_logos,
+        "valid": valid_logos,
+        "broken": broken_logos
+    }
 
 
 # ==========================================
@@ -351,9 +508,9 @@ def update_country(country, logo_map):
     if not all_channels:
 
         print(f"No se encontraron canales para {country}.")
+
         return None
 
-    # Asignar grupo y añadir logos ausentes.
     all_channels = [
         (
             add_missing_logo(
@@ -365,7 +522,10 @@ def update_country(country, logo_map):
         for extinf, url in all_channels
     ]
 
-    print(f"{country}: comprobando {len(all_channels)} canales...")
+    print(
+        f"{country}: comprobando "
+        f"{len(all_channels)} canales..."
+    )
 
     results = [False] * len(all_channels)
 
@@ -399,6 +559,8 @@ def update_country(country, logo_map):
         f"{failed} sin respuesta."
     )
 
+    logo_statistics(country, all_channels)
+
     minimum = max(1, int(len(all_channels) * 0.25))
 
     if len(working) < minimum:
@@ -409,6 +571,7 @@ def update_country(country, logo_map):
         )
 
         print("Se cancela la actualización.")
+
         return None
 
     return working
@@ -477,12 +640,12 @@ def save_all_playlists(country_lists, all_channels):
     temp_files = {}
     backup_files = {}
     replaced = []
+
     rollback_ok = True
     success = False
 
     try:
 
-        # Preparar todos los archivos nuevos.
         for destination, content in files_to_save.items():
 
             temp_files[destination] = write_temp_file(
@@ -490,7 +653,6 @@ def save_all_playlists(country_lists, all_channels):
                 content
             )
 
-        # Crear copias de seguridad.
         for destination in files_to_save:
 
             if os.path.exists(destination):
@@ -512,20 +674,24 @@ def save_all_playlists(country_lists, all_channels):
 
                 backup_files[destination] = None
 
-        # Sustituir archivos.
         for destination, temp_path in temp_files.items():
 
             os.replace(temp_path, destination)
+
             replaced.append(destination)
 
         success = True
 
-        print("Las tres listas M3U se han actualizado correctamente.")
+        print(
+            "Las tres listas M3U se han actualizado correctamente."
+        )
+
         return True
 
     except Exception as error:
 
         print(f"Error guardando las listas: {error}")
+
         print("Intentando recuperar los archivos anteriores...")
 
         for destination in reversed(replaced):
@@ -537,6 +703,7 @@ def save_all_playlists(country_lists, all_channels):
                 if backup_path and os.path.exists(backup_path):
 
                     os.replace(backup_path, destination)
+
                     backup_files[destination] = None
 
                 elif os.path.exists(destination):
@@ -553,9 +720,13 @@ def save_all_playlists(country_lists, all_channels):
                 )
 
         if rollback_ok:
-            print("Recuperación de archivos anteriores completada.")
+
+            print(
+                "Recuperación de archivos anteriores completada."
+            )
 
         else:
+
             print(
                 "ATENCIÓN: quedan copias de seguridad conservadas "
                 "para intentar recuperar los archivos."
@@ -565,7 +736,6 @@ def save_all_playlists(country_lists, all_channels):
 
     finally:
 
-        # Limpiar temporales.
         for path in temp_files.values():
 
             try:
@@ -576,7 +746,6 @@ def save_all_playlists(country_lists, all_channels):
             except OSError:
                 pass
 
-        # Limpiar copias de seguridad cuando sea seguro.
         if success or rollback_ok:
 
             for path in backup_files.values():
@@ -591,6 +760,34 @@ def save_all_playlists(country_lists, all_channels):
 
 
 # ==========================================
+# RESUMEN FINAL
+# ==========================================
+
+def final_statistics(country_lists, all_channels):
+
+    print("")
+    print("================================")
+    print(" RESUMEN FINAL IPTV")
+    print("================================")
+
+    print(
+        f"España: {len(country_lists['ES'])} canales activos"
+    )
+
+    print(
+        f"Rumanía: {len(country_lists['RO'])} canales activos"
+    )
+
+    print(
+        f"Total combinado: {len(all_channels)} canales activos"
+    )
+
+    print("================================")
+    print("Actualización terminada.")
+    print("================================")
+
+
+# ==========================================
 # PROGRAMA PRINCIPAL
 # ==========================================
 
@@ -598,7 +795,6 @@ def main():
 
     print("Iniciando actualización de las listas IPTV...")
 
-    # Descargar una sola vez la base de datos de logos.
     logo_map = download_logo_map()
 
     country_lists = {}
@@ -611,6 +807,7 @@ def main():
 
             print("Actualización cancelada.")
             print("Se conservan las listas anteriores.")
+
             return
 
         country_lists[country] = channels
@@ -623,9 +820,20 @@ def main():
 
         print("La lista combinada está vacía.")
         print("No se guarda ningún archivo.")
+
         return
 
-    save_all_playlists(country_lists, all_channels)
+    saved = save_all_playlists(
+        country_lists,
+        all_channels
+    )
+
+    if saved:
+
+        final_statistics(
+            country_lists,
+            all_channels
+        )
 
 
 if __name__ == "__main__":
