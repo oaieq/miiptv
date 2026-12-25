@@ -8,7 +8,7 @@ on:
 permissions:
   contents: write
 
-# Evitar dos actualizaciones simultáneas
+# Evitar ejecuciones simultáneas
 concurrency:
   group: actualizar-iptv-${{ github.ref }}
   cancel-in-progress: false
@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Descargar repositorio
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Preparar Python
         uses: actions/setup-python@v5
@@ -41,9 +43,13 @@ jobs:
 
           git add output/
 
-          if ! git diff --cached --quiet; then
-            git commit -m "Actualizar listas IPTV"
+          if git diff --cached --quiet; then
+            echo "No hay cambios en las listas."
+            exit 0
           fi
 
+          git commit -m "Actualizar listas IPTV"
+
           git pull --rebase origin "$GITHUB_REF_NAME"
-          git push
+
+          git push origin HEAD:"$GITHUB_REF_NAME"
