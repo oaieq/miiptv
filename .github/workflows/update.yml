@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# Evitar dos actualizaciones simultáneas
+concurrency:
+  group: actualizar-iptv-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   update:
     runs-on: ubuntu-latest
@@ -33,6 +38,12 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git add output/
-          git diff --cached --quiet || git commit -m "Actualizar listas IPTV"
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Actualizar listas IPTV"
+          fi
+
+          git pull --rebase origin "$GITHUB_REF_NAME"
           git push
