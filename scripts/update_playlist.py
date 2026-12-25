@@ -23,6 +23,17 @@ SOURCES = {
 
 LOGOS_URL = "https://iptv-org.github.io/api/logos.json"
 
+# Pro TV: enlace nuevo y respaldo de IPTV-org
+PROTV_NEW_URL = (
+    "https://cmero-ott-live.ssl.cdn.cra.cz/channels/"
+    "cme-ro-voyo-news/playlist.m3u8?offsetSeconds=0&url=0"
+)
+
+PROTV_NAME_PATTERN = re.compile(
+    r"^pro\s*tv(?:\s+hd)?$",
+    re.IGNORECASE
+)
+
 OUTPUT_DIR = "output"
 
 TIMEOUT = 20
@@ -32,7 +43,6 @@ LOGO_TIMEOUT = 10
 MAX_WORKERS = 20
 RETRIES = 2
 
-# Comprobación HLS
 MAX_HLS_VARIANTS = 3
 MAX_HLS_SEGMENTS = 3
 
@@ -382,7 +392,6 @@ def check_video_segment(url):
                         "Segmento vacío"
                     )
 
-                # Evitar confundir otra lista M3U8 con vídeo
                 if data.lstrip(
                     b"\xef\xbb\xbf \r\n\t"
                 ).startswith(b"#EXTM3U"):
@@ -437,10 +446,6 @@ def check_hls_playlist(url, depth=0):
                 if line.strip()
             ]
 
-            # ----------------------------------
-            # PRIMERO: BUSCAR VARIANTES HLS
-            # ----------------------------------
-
             variants = []
 
             for index, line in enumerate(lines):
@@ -460,7 +465,6 @@ def check_hls_playlist(url, depth=0):
                     if len(variants) >= MAX_HLS_VARIANTS:
                         break
 
-            # Si es una lista maestra, comprobar sus variantes
             if variants:
 
                 for variant_url in variants:
@@ -472,10 +476,6 @@ def check_hls_playlist(url, depth=0):
                         return True
 
                 return False
-
-            # ----------------------------------
-            # SEGUNDO: BUSCAR SEGMENTOS DE VIDEO
-            # ----------------------------------
 
             segments = []
 
@@ -491,7 +491,6 @@ def check_hls_playlist(url, depth=0):
                 if len(segments) >= MAX_HLS_SEGMENTS:
                     break
 
-            # Comprobar los segmentos encontrados
             for segment_url in segments:
 
                 if check_video_segment(segment_url):
@@ -519,7 +518,6 @@ def check_stream(url):
 
             path = urlparse(url).path.lower()
 
-            # Comprobar directamente los enlaces M3U8
             if path.endswith(".m3u8"):
 
                 if check_hls_playlist(url):
@@ -530,7 +528,6 @@ def check_stream(url):
 
                 continue
 
-            # Comprobación normal de otros formatos
             with requests.get(
                 url,
                 headers=HEADERS,
@@ -563,7 +560,6 @@ def check_stream(url):
                         "Respuesta vacía"
                     )
 
-                # Detectar HLS aunque no termine en .m3u8
                 if primer_bloque.lstrip(
                     b"\xef\xbb\xbf \r\n\t"
                 ).startswith(b"#EXTM3U"):
@@ -702,6 +698,17 @@ def logo_statistics(country, channels):
 
 
 # ==========================================
+# IDENTIFICAR PRO TV
+# ==========================================
+
+def is_protv(extinf):
+
+    name = extinf.split(",", 1)[-1].strip()
+
+    return bool(PROTV_NAME_PATTERN.fullmatch(name))
+
+
+# ==========================================
 # ACTUALIZAR PAÍS
 # ==========================================
 
@@ -721,6 +728,62 @@ def update_country(country, logo_map):
             return None
 
         all_channels.extend(parse_playlist(content))
+
+    # ----------------------------------
+    # SELECCIONAR UN SOLO PRO TV
+    # ----------------------------------
+
+    if country == "RO":
+
+        old_protv = [
+            channel for channel in all_channels
+            if is_protv(channel[0])
+        ]
+
+        other_channels = [
+            channel for channel in all_channels
+            if not is_protv(channel[0])
+        ]
+
+        selected_protv = None
+
+        print("Comprobando nuevo enlace de Pro TV...")
+
+        if check_stream(PROTV_NEW_URL):
+
+            selected_protv = (
+                '#EXTINF:-1 tvg-name="Pro TV" '
+                'group-title="RUMANIA",Pro TV',
+                PROTV_NEW_URL
+            )
+
+            print("Pro TV: nuevo enlace activo.")
+
+        else:
+
+            print("Nuevo enlace no disponible. Probando IPTV-org...")
+
+            for old_channel in old_protv:
+
+                if check_stream(old_channel[1]):
+
+                    selected_protv = old_channel
+                    print("Pro TV: respaldo IPTV-org activo.")
+                    break
+
+        if selected_protv:
+
+            other_channels.append(selected_protv)
+
+        else:
+
+            print("ATENCIÓN: no funciona ninguno de los enlaces de Pro TV.")
+
+        all_channels = other_channels
+
+    # ----------------------------------
+    # CONTINUAR ACTUALIZACIÓN NORMAL
+    # ----------------------------------
 
     all_channels = remove_duplicates(all_channels)
 
