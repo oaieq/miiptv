@@ -1,3 +1,4 @@
+
 name: Actualizar IPTV
 
 on:
@@ -8,7 +9,6 @@ on:
 permissions:
   contents: write
 
-# Evitar ejecuciones simultáneas
 concurrency:
   group: actualizar-iptv-${{ github.ref }}
   cancel-in-progress: false
@@ -50,6 +50,6 @@ jobs:
 
           git commit -m "Actualizar listas IPTV"
 
-          git pull --rebase origin "$GITHUB_REF_NAME"
+          git pull --rebase -X theirs origin "$GITHUB_REF_NAME"
 
           git push origin HEAD:"$GITHUB_REF_NAME"
