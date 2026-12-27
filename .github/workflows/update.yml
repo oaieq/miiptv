@@ -38,18 +38,39 @@ jobs:
 
       - name: Guardar listas actualizadas
         run: |
+          set -e
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add output/
+          mkdir -p /tmp/iptv-output
+          cp -a output/. /tmp/iptv-output/
 
-          if git diff --cached --quiet; then
-            echo "No hay cambios en las listas."
-            exit 0
-          fi
+          for intento in 1 2 3; do
+            echo "Intento de guardado: $intento"
 
-          git commit -m "Actualizar listas IPTV"
+            git fetch origin "$GITHUB_REF_NAME"
+            git reset --hard "origin/$GITHUB_REF_NAME"
 
-          git pull --rebase -X theirs origin "$GITHUB_REF_NAME"
+            mkdir -p output
+            cp -a /tmp/iptv-output/. output/
 
-          git push origin HEAD:"$GITHUB_REF_NAME"
+            git add output/
+
+            if git diff --cached --quiet; then
+              echo "No hay cambios en las listas."
+              exit 0
+            fi
+
+            git commit -m "Actualizar listas IPTV"
+
+            if git push origin HEAD:"$GITHUB_REF_NAME"; then
+              echo "Listas guardadas correctamente."
+              exit 0
+            fi
+
+            echo "No se pudo guardar. Se volverá a intentar."
+          done
+
+          echo "Error: no se pudieron guardar las listas después de 3 intentos."
+          exit 1
