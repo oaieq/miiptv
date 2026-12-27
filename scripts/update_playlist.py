@@ -16,6 +16,12 @@ SOURCES = {
     "RO": ["https://iptv-org.github.io/iptv/countries/ro.m3u"],
 }
 
+# Fuente adicional: se utiliza como respaldo para Rumanía.
+# Si no está disponible, la actualización continúa con la fuente principal.
+BACKUP_SOURCES = {
+    "RO": ["https://live.hacks.tools/iptv/languages/ron.m3u"],
+}
+
 LOGOS_URL = "https://iptv-org.github.io/api/logos.json"
 OUTPUT_DIR = "output"
 
@@ -378,14 +384,40 @@ async def logo_statistics(country, channels, session, semaphore):
 async def update_country(country, logo_map, session, semaphore):
     all_channels = []
 
+    # 1. Descargar las fuentes principales. Si falla una principal,
+    # se cancela para proteger las listas que ya funcionan.
     for url in SOURCES[country]:
         content = await download_playlist(session, url)
         if content is None:
-            print(f"No se pudo descargar una fuente de {country}.")
-            print("Se cancela la actualización.")
+            print(f"No se pudo descargar una fuente principal de {country}.")
+            print("Se cancela la actualización para proteger las listas anteriores.")
             return None
-        all_channels.extend(parse_playlist(content))
 
+        found = parse_playlist(content)
+        print(f"{country}: fuente principal: {len(found)} canales.")
+        all_channels.extend(found)
+
+    primary_count = len(all_channels)
+
+    # 2. Descargar fuentes de respaldo. Si fallan, no se cancela el proceso.
+    for url in BACKUP_SOURCES.get(country, []):
+        content = await download_playlist(session, url)
+        if content is None:
+            print(f"{country}: la fuente de respaldo no está disponible; se continúa.")
+            continue
+
+        found = parse_playlist(content)
+        print(f"{country}: fuente de respaldo: {len(found)} canales.")
+        all_channels.extend(found)
+
+    backup_count = len(all_channels) - primary_count
+    print(
+        f"{country}: total descargado: {len(all_channels)} "
+        f"(principal: {primary_count}, respaldo: {backup_count})."
+    )
+
+    # La fuente principal tiene prioridad: al eliminar duplicados,
+    # se conserva la primera aparición de cada URL.
     all_channels = remove_duplicates(all_channels)
     if not all_channels:
         print(f"No se encontraron canales para {country}.")
