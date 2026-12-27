@@ -186,15 +186,19 @@ async def check_video_segment(session, url, semaphore):
     return False
 
 
-async def check_hls_playlist(session, url, semaphore, depth=0, proxy_mode=False):
+async def check_hls_playlist(session, url, semaphore, depth=0):
+    """Comprueba HLS y devuelve activo, dudoso o caido."""
     if depth > MAX_HLS_DEPTH:
-        return False
+        return "dudoso"
+
     for attempt in range(RETRIES + 1):
         try:
             async with semaphore:
                 content, content_type, base_url = await request_text(session, url, TIMEOUT)
+
             if not is_hls_playlist(content, content_type):
-                return False
+                return "caido"
+
             lines = [line.strip() for line in content.splitlines() if line.strip()]
             variants = []
             for index, line in enumerate(lines):
@@ -205,65 +209,77 @@ async def check_hls_playlist(session, url, semaphore, depth=0, proxy_mode=False)
                             break
                     if len(variants) >= MAX_HLS_VARIANTS:
                         break
+
             if variants:
-                checks = await asyncio.gather(*(
-                    check_hls_playlist(session, variant, semaphore, depth + 1, proxy_mode)
+                results = await asyncio.gather(*(
+                    check_hls_playlist(session, variant, semaphore, depth + 1)
                     for variant in variants
                 ))
-                if any(checks):
-                    return True
-                if proxy_mode:
-                    print("Proxy HLS: playlist válida; se conserva para probarla en el reproductor.")
-                    return True
-                return False
+                if "activo" in results:
+                    return "activo"
+                # El manifiesto maestro existe: no se descarta por fallos en variantes.
+                return "dudoso"
 
             segments = [urljoin(base_url, line) for line in lines if not line.startswith("#")][:MAX_HLS_SEGMENTS]
             if not segments:
-                return False
-            checks = await asyncio.gather(*(check_video_segment(session, segment, semaphore) for segment in segments))
-            if any(checks):
-                return True
-            if proxy_mode:
-                print("Proxy HLS: playlist válida; segmentos no verificables desde el comprobador. Se conserva.")
-                return True
-            return False
+                return "dudoso"
+
+            checks = await asyncio.gather(*(
+                check_video_segment(session, segment, semaphore) for segment in segments
+            ))
+            return "activo" if any(checks) else "dudoso"
+
+        except aiohttp.ClientResponseError as error:
+            # 404/410 indican que el recurso no existe; otros códigos pueden ser bloqueos.
+            if error.status in (404, 410):
+                return "caido"
+            if error.status in (401, 403, 408, 429) or error.status >= 500:
+                return "dudoso"
+            if attempt < RETRIES:
+                await asyncio.sleep(1)
         except (aiohttp.ClientError, asyncio.TimeoutError):
             if attempt < RETRIES:
                 await asyncio.sleep(1)
-    return False
+
+    # Un error de red no demuestra que el canal haya desaparecido.
+    return "dudoso"
 
 
 async def check_stream(session, url, semaphore):
-    proxy_mode = is_proxy_hls_url(url)
+    # HLS gestiona sus propios reintentos; no se repiten aquí.
+    if is_hls_url(url):
+        return await check_hls_playlist(session, url, semaphore)
+
     for attempt in range(RETRIES + 1):
         try:
-            if is_hls_url(url):
-                if await check_hls_playlist(session, url, semaphore, proxy_mode=proxy_mode):
-                    return True
-                if attempt < RETRIES:
-                    await asyncio.sleep(1)
-                continue
-
             async with semaphore:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=TIMEOUT),
                                        allow_redirects=True) as response:
+                    if response.status in (404, 410):
+                        return "caido"
+                    if response.status in (401, 403, 408, 429) or response.status >= 500:
+                        return "dudoso"
                     if response.status not in (200, 206):
                         raise aiohttp.ClientError(f"HTTP {response.status}")
                     content_type = response.headers.get("Content-Type", "").lower()
                     if "text/html" in content_type:
-                        return False
+                        return "caido"
                     first_block = await response.content.read(1024)
                     if not first_block:
                         raise aiohttp.ClientError("Respuesta vacía")
                     looks_hls = (first_block.lstrip(b"\xef\xbb\xbf \r\n\t").startswith(b"#EXTM3U")
                                  or "mpegurl" in content_type)
+
             if looks_hls:
-                return await check_hls_playlist(session, url, semaphore, proxy_mode=proxy_mode)
-            return True
+                return await check_hls_playlist(session, url, semaphore)
+            return "activo"
+
         except (aiohttp.ClientError, asyncio.TimeoutError):
             if attempt < RETRIES:
                 await asyncio.sleep(1)
-    return False
+
+    # Timeout o error de conexión: conservar para revisión manual.
+    return "dudoso"
 
 
 async def logo_statistics(country, channels, session, semaphore):
@@ -326,17 +342,21 @@ async def update_country(country, logo_map, session, semaphore):
                     for extinf, url in all_channels]
     print(f"{country}: comprobando {len(all_channels)} canales...")
     results = await asyncio.gather(*(check_stream(session, channel[1], semaphore) for channel in all_channels))
-    working = [channel for channel, is_working in zip(all_channels, results) if is_working]
-    failed = len(all_channels) - len(working)
-    print(f"{country}: {len(working)} activos, {failed} sin respuesta.")
+    active = [channel for channel, status in zip(all_channels, results) if status == "activo"]
+    doubtful = [channel for channel, status in zip(all_channels, results) if status == "dudoso"]
+    failed = sum(status == "caido" for status in results)
+
+    # Se publican los activos y los dudosos; solo se excluyen los que fallan claramente.
+    retained = active + doubtful
+    print(f"{country}: {len(active)} activos, {len(doubtful)} dudosos conservados, {failed} caídos.")
     await logo_statistics(country, all_channels, session, semaphore)
 
     minimum = max(1, int(len(all_channels) * 0.25))
-    if len(working) < minimum:
-        print(f"{country}: quedan solamente {len(working)} canales activos. Mínimo necesario: {minimum}.")
+    if len(retained) < minimum:
+        print(f"{country}: quedan solamente {len(retained)} canales conservables. Mínimo necesario: {minimum}.")
         print("Se cancela la actualización.")
         return None
-    return working
+    return retained
 
 
 def playlist_text(channels):
@@ -428,9 +448,9 @@ def final_statistics(country_lists, all_channels):
     print("\n================================")
     print(" RESUMEN FINAL IPTV")
     print("================================")
-    print(f"España: {len(country_lists['ES'])} canales activos")
-    print(f"Rumanía: {len(country_lists['RO'])} canales activos")
-    print(f"Total combinado: {len(all_channels)} canales activos")
+    print(f"España: {len(country_lists['ES'])} canales conservados (activos + dudosos)")
+    print(f"Rumanía: {len(country_lists['RO'])} canales conservados (activos + dudosos)")
+    print(f"Total combinado: {len(all_channels)} canales conservados")
     print("================================")
     print("Actualización terminada.")
     print("================================")
