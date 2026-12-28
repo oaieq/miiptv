@@ -1236,8 +1236,9 @@ async def update_country(
         for status in results
     )
 
-    # Se conservan activos y dudosos.
-    retained = active + doubtful
+  # Se conservan TODOS los canales descargados.
+# La comprobación solo informa del estado; no elimina canales.
+retenido = list(todos_los_canales)
 
     print(
         f"{country}: {len(active)} activos, "
