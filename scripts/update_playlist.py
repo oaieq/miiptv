@@ -1,4 +1,3 @@
-
 import asyncio
 import os
 import re
@@ -1236,14 +1235,15 @@ async def update_country(
         for status in results
     )
 
-  # Se conservan TODOS los canales descargados.
-# La comprobación solo informa del estado; no elimina canales.
-retenido = list(todos_los_canales)
+    # Se conservan TODOS los canales descargados.
+    # La comprobación solo informa del estado; no elimina canales.
+    retained = list(all_channels)
 
     print(
         f"{country}: {len(active)} activos, "
-        f"{len(doubtful)} dudosos conservados, "
-        f"{failed} caídos."
+        f"{len(doubtful)} dudosos, "
+        f"{failed} caídos. "
+        f"Se conservan {len(retained)} canales."
     )
 
     await logo_statistics(
